@@ -1,0 +1,5 @@
+streamlit==1.50.0
+deltalake==1.1.4
+pyarrow==21.0.0
+pandas==2.3.2
+plotly==6.3.0

@@ -1,0 +1,4 @@
+confluent-kafka==2.6.1
+websockets==15.0.1
+pydantic==2.11.7
+requests==2.32.3

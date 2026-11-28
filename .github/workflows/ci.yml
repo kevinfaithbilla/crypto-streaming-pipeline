@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install ruff==0.13.0
+      - run: ruff check .
+
+  test:
+    name: pytest (${{ matrix.lake }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lake: [parquet, delta]   # delta = real Delta Lake jars, incl. the MERGE upsert
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: pip install -r requirements-dev.txt
+      - name: Run tests
+        env:
+          TEST_WITH_DELTA: ${{ matrix.lake == 'delta' && '1' || '0' }}
+        run: python -m pytest -q
+
+  e2e:
+    name: end-to-end (Docker, Redpanda, Delta)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build images
+        run: docker compose build producer spark
+      - name: Start Redpanda
+        run: docker compose up -d --wait redpanda
+      - name: Replay recorded frames through the real producer
+        run: >
+          docker compose run --rm -v "$PWD/tests/data:/replay:ro"
+          producer --replay /replay/sample_frames.jsonl
+      - name: Run every streaming query once (AVAILABLE_NOW)
+        run: docker compose run --rm -e AVAILABLE_NOW=true spark
+      - name: Report
+        run: |
+          docker compose run --rm spark python -m streaming.tools report | tee report.md
+          grep -q "| silver trades | 33 |" report.md
+          grep -q "| dlq messages | 3 |" report.md
+          grep -q "| large trade alerts | 1 |" report.md
+      - if: always()
+        run: docker compose logs --tail=200; docker compose down -v
+
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: azure/terraform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check -recursive -diff
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate

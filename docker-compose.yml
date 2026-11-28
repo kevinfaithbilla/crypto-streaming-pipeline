@@ -1,0 +1,86 @@
+# Real-time crypto pipeline: Coinbase -> Redpanda -> Spark -> Delta Lake -> Streamlit
+#
+#   docker compose up -d --build        # start everything (about 3 GB RAM in use)
+#   open http://localhost:8501           # dashboard
+#   docker compose down                  # stop (data stays in ./data)
+#
+# Tuned for an 8 GB laptop with Docker limited to 5 GB: single Redpanda node in
+# dev-container mode (no ZooKeeper, no JVM), one small Spark driver (local[2]).
+
+name: crypto-streaming
+
+x-env: &env
+  env_file:
+    - path: .env
+      required: false
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v26.2.7
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1G
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --default-log-level=warn
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "19092:19092" # Kafka API for tools on your laptop (rpk, kcat)
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    mem_limit: 1536m
+    restart: unless-stopped
+
+  producer:
+    <<: *env
+    build: ./producer
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      EVENTHUBS_CONNECTION_STRING: ""   # local mode always uses Redpanda
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    mem_limit: 256m
+    restart: unless-stopped
+
+  spark:
+    <<: *env
+    build: ./spark
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      EVENTHUBS_CONNECTION_STRING: ""
+      LAKE_ROOT: /data/lake
+      CHECKPOINT_ROOT: /data/checkpoints
+      AZURE_STORAGE_ACCOUNT: ""
+      AZURE_STORAGE_KEY: ""
+    volumes:
+      - ./data/lake:/data/lake
+      - ./data/checkpoints:/data/checkpoints
+    ports:
+      - "4040:4040" # Spark UI -> Structured Streaming tab
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    mem_limit: 2560m
+    restart: unless-stopped
+
+  dashboard:
+    <<: *env
+    build: ./dashboard
+    environment:
+      # Local lake by default. For the Azure run, put LAKE_ROOT=abfss://... and the
+      # AZURE_STORAGE_* values in .env and start only this service (see README).
+      LAKE_ROOT: ${LAKE_ROOT:-/data/lake}
+    volumes:
+      - ./data/lake:/data/lake:ro
+    ports:
+      - "8501:8501"
+    mem_limit: 384m
+    restart: unless-stopped

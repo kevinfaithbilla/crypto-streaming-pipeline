@@ -1,0 +1,38 @@
+# Secrets
+.env
+*.env
+!.env.example
+
+# Local data
+data/*
+!data/.gitkeep
+checkpoints/
+spark-warehouse/
+metastore_db/
+derby.log
+*.jsonl
+!tests/data/*.jsonl
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!example.tfvars
+.terraform.lock.hcl
+crash.log
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+results.md

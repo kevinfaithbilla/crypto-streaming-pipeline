@@ -1,0 +1,5 @@
+-r producer/requirements.txt
+-r spark/requirements.txt
+-r dashboard/requirements.txt
+pytest==8.4.2
+ruff==0.13.0
