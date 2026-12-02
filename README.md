@@ -11,8 +11,11 @@ with 1-minute OHLCV candles, VWAP, buy/sell volume, large-trade alerts and pipel
 It runs on a laptop with one command (`docker compose up -d --build`, about 3 GB of RAM), and
 on Azure (Event Hubs + ADLS Gen2 + Container Instances) with Terraform.
 
-**Measured on live data (Run 2, 55 min):** 42,870 trades, $38M of volume, 0 lost, 0 quarantined,
-trade → candle latency p50 25 s / p95 58 s on an 8 GB laptop.
+**Deployed on Azure (Run 3, 82 min, Event Hubs + ADLS Gen2 + Container Instances):** 78,567 trades,
+$46.25M of volume, 0 dead-lettered, 0 quarantined, 0 consumer lag, trade → candle latency
+p50 55 s / p95 90 s on 1.5 vCPU.
+**On a laptop (Run 2, 55 min):** 42,870 trades, $38M of volume, 0 lost, 0 quarantined,
+trade → candle latency p50 25 s / p95 58 s on an 8 GB MacBook Air.
 [All results ↓](#results)
 
 ![Dashboard](docs/images/dashboard.png)
@@ -139,10 +142,12 @@ Optional settings (products, thresholds, watermark, trigger interval) are in `.e
 
 ## Run on Azure (about 1 hour, then destroy)
 
-Uses an **Azure for Students** subscription ($100 credit, no credit card).
+Works on any Azure subscription. Run 3 below used a Pay-As-You-Go subscription in East US.
 Resources: Event Hubs **Standard** (the Basic tier has no Kafka endpoint), an ADLS Gen2
 storage account, and one Container Instances group with **2 vCPU in total** (producer
-0.5 + Spark 1.5), which stays inside the student vCPU quota. No Databricks.
+0.5 + Spark 1.5), small enough for the Azure for Students vCPU quota too. No Databricks.
+
+![Azure resource group](docs/images/azure-resources.png)
 
 1. **Publish the images.** Push the repo to GitHub. The `images` workflow builds the
    producer, Spark and dashboard images and pushes them to `ghcr.io`. Then, for each
@@ -153,25 +158,35 @@ storage account, and one Container Instances group with **2 vCPU in total** (pro
    git clone https://github.com/kevinfaithbilla/crypto-streaming-pipeline.git
    cd crypto-streaming-pipeline
    ./scripts/azure_allowed_regions.sh             # student accounts may only use a few regions
-   ./scripts/azure_deploy.sh <allowed-region> kevinfaithbilla
+   ./scripts/azure_deploy.sh <region> kevinfaithbilla
    ```
 3. **Watch it run:** the deploy script prints the `az container logs` commands.
 4. **Dashboard on the cloud lake:**
    `./scripts/azure_dashboard_env.sh > dashboard.env`. Download `dashboard.env` from Cloud
    Shell (Manage files → Download), copy it to `.env` on your laptop, then run
    `docker compose up -d --build dashboard` and open http://localhost:8501.
-5. **Take screenshots**, then **tear down everything:**
+5. **Measure, take screenshots, then tear down everything:**
    ```bash
+   az container stop -g rg-crypto-streaming -n aci-crypto-pipeline
+   # on the laptop, with the .env from step 4 loaded:
+   docker compose run --rm --no-deps -e LAKE_ROOT -e AZURE_STORAGE_ACCOUNT -e AZURE_STORAGE_KEY \
+     spark python -m streaming.tools report
    ./scripts/azure_destroy.sh
    ```
+   Cloud Shell without a storage account is ephemeral: after a timeout the clone and the
+   Terraform state are gone. In that case delete the resource group directly with
+   `az group delete -n rg-crypto-streaming --yes`.
    Delete `dashboard.env` / `.env` afterwards: they contain a storage key.
 
+**Event Hubs and Kafka compression.** Event Hubs supports Kafka compression only in the
+Premium and Dedicated tiers. On Standard, the first deploy failed: every gzip batch was rejected
+with `UNSUPPORTED_FOR_MESSAGE_FORMAT`. The producer now sends uncompressed batches
+(`compression.type: none` in `producer/crypto_producer/kafka_io.py`).
+
 **Cost notes.** Event Hubs Standard is billed per throughput-unit hour, Container Instances
-per vCPU-second and GB-second, and storage per GB stored and per operation. A 1-hour run with
-1 throughput unit, 2 vCPU / 3.5 GB and a few MB of data is a small fraction of the $100
-student credit. Check the exact amount in **Cost Management** after the run. Credit-based
-student subscriptions stop when the credit runs out; they don't bill a card. Check prices for
-your region on the
+per vCPU-second and GB-second, and storage per GB stored and per operation. Set a budget
+alert before deploying (Run 3 used a $5 monthly budget with alerts at 50% and 100%) and check
+the exact amount in **Cost Management** after the run. Check prices for your region on the
 [Event Hubs](https://azure.microsoft.com/pricing/details/event-hubs/) and
 [Container Instances](https://azure.microsoft.com/pricing/details/container-instances/)
 pricing pages.
@@ -287,6 +302,49 @@ Notes
   42,870. Silver has 42,869 because 1 duplicate was removed, matching the producer's
   `out_of_order: 1`. Across the network switch the paging REST backfill recovered 467
   trades with 0 unrecoverable, so no trade was lost from the exchange to the lake.
+### Run 3: 82-minute run on Azure (2 Dec 2026, East US)
+
+Producer and Spark ran in Azure Container Instances (0.5 vCPU / 0.5 GB and 1.5 vCPU / 3 GB),
+reading from and writing to Event Hubs (Standard, 1 throughput unit, 3 partitions) and Delta
+tables in ADLS Gen2, with a 15 s trigger. Run from 07:55 to 09:17 UTC, then the container group was
+stopped and the report was computed from the Delta tables in ADLS.
+
+![Dashboard reading the Azure lake](docs/images/azure-dashboard.png)
+
+| Metric | Value |
+|---|---|
+| Trades ingested (bronze) | **78,695** |
+| Trades in silver (valid, de-duplicated) | **78,567** |
+| Duplicates removed (`trade_id`) | 128 |
+| Quarantined / producer DLQ | **0 / 0** |
+| Late rows dropped by watermark | 0 |
+| 1-minute candles (gold) | 246 (82 minutes × 3 products) |
+| Large-trade alerts | 18 |
+| Trades by product | BTC-USD 60,796 · ETH-USD 10,718 · SOL-USD 7,053 |
+| USD volume processed | BTC-USD $29.08M · ETH-USD $13.13M · SOL-USD $4.05M (total $46.25M) |
+| Throughput | avg **15.95 events/s**, peak 333 events/s |
+| Trades recovered by REST backfill | 11 |
+| **Trade → gold candle latency** | **p50 55.4 s, p95 89.9 s** |
+| Exchange → producer latency | p50 17 ms, p95 12.9 s (see note) |
+| Micro-batch duration, p50 / p95 | bronze 12.1 / 26.2 s · silver 13.6 / 25.1 s · candles 31.3 / 60.7 s |
+| Max Kafka consumer lag | 0 offsets |
+| Producer stats at 08:27 UTC (32 min in) | 45,175 trades sent, 0 DLQ, 0 gaps, 0 missing, 0 reconnects |
+| Event Hubs (portal, 1-hour view) | 0 server errors; all 16.86k incoming requests successful |
+
+Notes
+- **Reconciliation.** Bronze − silver = 78,695 − 78,567 = 128, exactly the number of
+  duplicate `trade_id`s, and 0 rows were quarantined. Every valid trade that reached bronze
+  is in silver.
+- **Why latency is about 2× the laptop.** Spark had 1.5 vCPU (the laptop run had two full
+  cores) and every micro-batch writes to remote ADLS storage instead of a local disk.
+  Micro-batches took 12–14 s for bronze and silver and 31 s for candles at p50, which is close
+  to or above the 15 s trigger, and Spark logged "falling behind" warnings. More vCPU, or
+  fewer hops, would bring this down.
+- **Exchange → producer p95 of 12.9 s** is measured but not yet explained. The p50 is 17 ms,
+  and the 11 backfilled trades are too few to move the p95 on their own. It's on the
+  next-steps list.
+
+![Event Hubs metrics](docs/images/azure-eventhubs.png)
 <!-- RESULTS:END -->
 
 ## Screenshots
@@ -297,7 +355,10 @@ Notes
 | Pipeline health panel | `docs/images/pipeline-health.png` |
 | Spark UI, Structured Streaming tab | `docs/images/spark-streaming-ui.png` |
 | Azure resource group | `docs/images/azure-resources.png` |
+| Azure Data Lake (ADLS Gen2) medallion folders | `docs/images/azure-datalake.png` |
+| Event Hubs metrics | `docs/images/azure-eventhubs.png` |
 | ACI container logs | `docs/images/aci-logs.png` |
+| Dashboard reading the Azure lake | `docs/images/azure-dashboard.png` |
 
 ---
 
@@ -315,6 +376,7 @@ tests/         pytest suite + a small synthetic replay file
 ## Possible next steps
 
 - Managed identity instead of a storage key for Spark on Azure.
+- Find the cause of the 12.9 s exchange → producer p95 in the Azure run.
 - Schema Registry (Avro/Protobuf) instead of JSON envelopes.
 - Scheduled `OPTIMIZE` / `VACUUM` job for the small files that streaming creates
   (`make optimize` does it manually).
