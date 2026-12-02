@@ -33,7 +33,7 @@ def producer_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
         "client.id": "coinbase-producer",
         "acks": "all",
         "linger.ms": 20,
-        "compression.type": "gzip",  # the codec Event Hubs accepts
+        "compression.type": "none",  # Event Hubs Standard tier rejects compressed batches
         "message.timeout.ms": 60000,
     }
     if conn:
